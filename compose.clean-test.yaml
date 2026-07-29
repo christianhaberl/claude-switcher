@@ -1,0 +1,18 @@
+services:
+  clean-test:
+    image: claude-switcher-clean-test:latest
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      args:
+        CLAUDE_CODE_VERSION: ${CLAUDE_CODE_VERSION:-latest}
+    environment:
+      DISABLE_AUTOUPDATER: "1"
+      TERM: "${TERM:-xterm-256color}"
+    stdin_open: true
+    tty: true
+    volumes:
+      - claude-test-home:/home/node
+
+volumes:
+  claude-test-home:

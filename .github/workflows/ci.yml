@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install test tools
+        run: sudo apt-get update && sudo apt-get install -y jq shellcheck
+
+      - name: Check Bash syntax
+        run: bash -n claude-switcher tests/test.sh tests/fake-bin/curl
+
+      - name: Run ShellCheck
+        run: shellcheck claude-switcher tests/test.sh tests/fake-bin/curl
+
+      - name: Run tests
+        run: ./tests/test.sh
+
+      - name: Verify no tracked private demo files
+        run: |
+          if git ls-files '.demo-private/**' | grep -q .; then
+            echo "Private demo files must not be tracked." >&2
+            exit 1
+          fi

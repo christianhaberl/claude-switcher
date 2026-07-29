@@ -1,0 +1,982 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+
+VERSION="0.1.0-alpha.1"
+
+CLAUDE_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+SETTINGS="$CLAUDE_DIR/settings.json"
+CREDENTIALS="$CLAUDE_DIR/.credentials.json"
+CLAUDE_STATE="${CLAUDE_STATE_FILE:-$HOME/.claude.json}"
+
+SWITCH_DIR="$CLAUDE_DIR/claude-switcher"
+BASELINE="$SWITCH_DIR/settings.baseline.json"
+ABSENT_MARKER="$SWITCH_DIR/settings.was-absent"
+REQUESTY_KEY_FILE="$SWITCH_DIR/requesty.token"
+REQUESTY_ALLOWLIST_FILE="$SWITCH_DIR/requesty-models.allowlist"
+USAGE_CACHE_DIR="$SWITCH_DIR/usage-cache"
+LOCK_FILE="$SWITCH_DIR/switch.lock"
+
+# Migration from the previously used claude-requesty script.
+LEGACY_STATE_DIR="$CLAUDE_DIR/requesty-switch"
+LEGACY_BASELINE="$LEGACY_STATE_DIR/settings.original.json"
+LEGACY_ABSENT_MARKER="$LEGACY_STATE_DIR/settings.was-absent"
+
+ACCOUNT_DIR="$CLAUDE_DIR/credential-profiles"
+ACTIVE_ACCOUNT="$ACCOUNT_DIR/.active-profile"
+
+DEFAULT_REQUESTY_BASE_URL="https://router.requesty.ai"
+DEFAULT_CLAUDE_USAGE_URL="https://api.anthropic.com/api/oauth/usage"
+DEFAULT_USAGE_CACHE_TTL=60
+DEFAULT_LOCK_TIMEOUT=10
+LOCK_HELD=false
+
+die() {
+  printf 'Error: %s\n' "$*" >&2
+  exit 1
+}
+
+need_command() {
+  command -v "$1" >/dev/null 2>&1 || die "$1 is required but is not installed."
+}
+
+valid_json_object() {
+  jq -e 'type == "object"' "$1" >/dev/null 2>&1
+}
+
+valid_credentials() {
+  jq -e '
+    type == "object"
+    and (.claudeAiOauth | type == "object")
+    and (.claudeAiOauth.accessToken | type == "string" and length > 0)
+    and (.claudeAiOauth.refreshToken | type == "string" and length > 0)
+  ' "$1" >/dev/null 2>&1
+}
+
+valid_account_name() {
+  [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._@+-]{0,126}[A-Za-z0-9]$ ]] ||
+    die "Invalid account name '$1'. Use an email address or a short alias."
+}
+
+valid_requesty_target() {
+  [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._@:+/-]*$ ]] ||
+    die "Invalid Requesty target '$1'; expected provider/model or policy/NAME."
+}
+
+ensure_dirs() {
+  mkdir -p "$CLAUDE_DIR" "$SWITCH_DIR" "$ACCOUNT_DIR" "$USAGE_CACHE_DIR"
+  chmod 700 "$CLAUDE_DIR" "$SWITCH_DIR" "$ACCOUNT_DIR" "$USAGE_CACHE_DIR" 2>/dev/null || true
+}
+
+acquire_lock() {
+  local timeout="${CLAUDE_SWITCHER_LOCK_TIMEOUT:-$DEFAULT_LOCK_TIMEOUT}"
+  [[ "$LOCK_HELD" == true ]] && return 0
+  need_command flock
+  [[ "$timeout" =~ ^[0-9]+$ ]] || die "CLAUDE_SWITCHER_LOCK_TIMEOUT must be an integer."
+  ensure_dirs
+  exec 9>"$LOCK_FILE"
+  chmod 600 "$LOCK_FILE"
+  flock -w "$timeout" 9 ||
+    die "Another claude-switcher process is active (lock timed out after ${timeout}s)."
+  LOCK_HELD=true
+}
+
+usage() {
+  cat <<'EOF'
+Switch Claude Code between native Claude subscriptions and Requesty targets.
+
+Interactive:
+  claude-switcher
+  claude-switcher claude
+  claude-switcher requesty
+
+Direct / non-interactive:
+  claude-switcher claude EMAIL
+  claude-switcher requesty policy/NAME
+
+Management:
+  claude-switcher setup [EMAIL]
+  claude-switcher status
+  claude-switcher version
+  claude-switcher claude usage [--json] [--refresh]
+  claude-switcher requesty policies [--json]
+  claude-switcher requesty models [--json]
+  claude-switcher requesty choices [--json]
+  claude-switcher config restore-baseline
+  claude-switcher help
+
+Examples:
+  claude-switcher claude user@example.com
+  claude-switcher requesty policy/coding-default
+
+Environment variables:
+  REQUESTY_API_KEY       Requesty key for setup or automation
+  REQUESTY_BASE_URL      Standard: https://router.requesty.ai
+  REQUESTY_POLICY_ALLOWLIST
+                          Comma-separated policy IDs for the policy list
+  REQUESTY_MODEL_ALLOWLIST
+                          Comma-separated model/policy IDs for the picker
+  CLAUDE_CONFIG_DIR      Standard: ~/.claude
+  CLAUDE_STATE_FILE      Standard: ~/.claude.json
+  CLAUDE_USAGE_CACHE_TTL Default: 60 seconds
+  CLAUDE_SWITCHER_LOCK_TIMEOUT
+                          Default: 10 seconds
+  CLAUDE_SWITCHER_NO_FZF Set to 1 for numbered menus
+EOF
+}
+
+choose() {
+  local prompt="$1"
+  shift
+  local options=("$@")
+  local selected="" answer index
+
+  ((${#options[@]} > 0)) || die "No entries are available for '$prompt'."
+  [[ -t 0 ]] || die "Interactive selection requires a terminal. Pass the selection as an argument."
+
+  if [[ "${CLAUDE_SWITCHER_NO_FZF:-0}" != 1 ]] &&
+     command -v fzf >/dev/null 2>&1; then
+    set +e
+    selected="$(
+      printf '%s\n' "${options[@]}" |
+        fzf --height=~40% --reverse --border --prompt="$prompt > " --no-multi
+    )"
+    index=$?
+    set -e
+    [[ $index -eq 0 && -n "$selected" ]] || exit 130
+    printf '%s\n' "$selected"
+    return
+  fi
+
+  printf '\n%s\n\n' "$prompt" >&2
+  for index in "${!options[@]}"; do
+    printf '  %d) %s\n' "$((index + 1))" "${options[$index]}" >&2
+  done
+  while true; do
+    printf '\nSelection [1-%d]: ' "${#options[@]}" >&2
+    read -r answer
+    if [[ "$answer" =~ ^[0-9]+$ ]] &&
+       ((answer >= 1 && answer <= ${#options[@]})); then
+      printf '%s\n' "${options[$((answer - 1))]}"
+      return
+    fi
+    printf 'Invalid selection.\n' >&2
+  done
+}
+
+active_baseline_files() {
+  if [[ -f "$BASELINE" || -f "$ABSENT_MARKER" ]]; then
+    printf '%s\n%s\n' "$BASELINE" "$ABSENT_MARKER"
+  elif [[ -f "$LEGACY_BASELINE" || -f "$LEGACY_ABSENT_MARKER" ]]; then
+    printf '%s\n%s\n' "$LEGACY_BASELINE" "$LEGACY_ABSENT_MARKER"
+  else
+    printf '%s\n%s\n' "$BASELINE" "$ABSENT_MARKER"
+  fi
+}
+
+save_baseline_once() {
+  local files baseline absent
+  mapfile -t files < <(active_baseline_files)
+  baseline="${files[0]}"
+  absent="${files[1]}"
+
+  if [[ -e "$baseline" || -e "$absent" ]]; then
+    return
+  fi
+
+  ensure_dirs
+  if [[ -f "$SETTINGS" ]]; then
+    valid_json_object "$SETTINGS" || die "$SETTINGS does not contain a valid JSON object."
+    install -m 600 "$SETTINGS" "$baseline"
+  elif [[ -e "$SETTINGS" ]]; then
+    die "$SETTINGS is not a regular file."
+  else
+    : >"$absent"
+    chmod 600 "$absent"
+  fi
+}
+
+baseline_is_saved() {
+  [[ -f "$BASELINE" || -f "$ABSENT_MARKER" ||
+     -f "$LEGACY_BASELINE" || -f "$LEGACY_ABSENT_MARKER" ]]
+}
+
+restore_baseline() {
+  local quiet="${1:-false}"
+  local files baseline absent tmp removed
+  acquire_lock
+  mapfile -t files < <(active_baseline_files)
+  baseline="${files[0]}"
+  absent="${files[1]}"
+
+  if [[ -f "$baseline" ]]; then
+    valid_json_object "$baseline" ||
+      die "The saved Claude baseline is invalid; no changes were made."
+    tmp="$(mktemp "$CLAUDE_DIR/.settings.restore.XXXXXX")"
+    install -m 600 "$baseline" "$tmp"
+    mv -f "$tmp" "$SETTINGS"
+  elif [[ -f "$absent" ]]; then
+    if [[ -f "$SETTINGS" ]]; then
+      removed="$SWITCH_DIR/settings.removed-on-restore.$(date -u +%Y%m%dT%H%M%SZ).json"
+      mv "$SETTINGS" "$removed"
+      chmod 600 "$removed"
+    fi
+  else
+    [[ "$quiet" == true ]] && return
+    die "No saved baseline is available."
+  fi
+
+  rm -f "$baseline" "$absent"
+  if [[ "$quiet" != true ]]; then
+    printf 'Claude baseline restored.\n'
+  fi
+}
+
+store_requesty_key() {
+  local key="$1"
+  [[ -n "$key" ]] || die "The Requesty key must not be empty."
+  acquire_lock
+  ensure_dirs
+  printf '%s\n' "$key" >"$REQUESTY_KEY_FILE"
+  chmod 600 "$REQUESTY_KEY_FILE"
+}
+
+get_requesty_key() {
+  local allow_prompt="${1:-true}"
+  local key="${REQUESTY_API_KEY:-}"
+
+  if [[ -z "$key" && -f "$REQUESTY_KEY_FILE" ]]; then
+    key="$(<"$REQUESTY_KEY_FILE")"
+  fi
+  if [[ -z "$key" && -f "$SETTINGS" ]]; then
+    key="$(jq -r '
+      if ((.env.ANTHROPIC_BASE_URL? // "") | test("^https://router(\\.eu)?\\.requesty\\.ai/?$"))
+      then (.env.ANTHROPIC_AUTH_TOKEN // "")
+      else ""
+      end
+    ' "$SETTINGS" 2>/dev/null || true)"
+  fi
+  if [[ -z "$key" && "$allow_prompt" == true ]]; then
+    [[ -t 0 ]] || die "No Requesty key is available. Run 'claude-switcher setup'."
+    read -r -s -p "Requesty API-Key: " key
+    printf '\n' >&2
+  fi
+  [[ -n "$key" ]] || die "No Requesty key is available. Run 'claude-switcher setup'."
+  store_requesty_key "$key"
+  printf '%s\n' "$key"
+}
+
+requesty_catalog() {
+  local key base_url body http_code
+  key="$(get_requesty_key true)"
+  base_url="${REQUESTY_BASE_URL:-$DEFAULT_REQUESTY_BASE_URL}"
+  [[ "$base_url" == https://* ]] || die "REQUESTY_BASE_URL must start with https://."
+  body="$(mktemp /tmp/claude-switcher-models.XXXXXX.json)"
+
+  set +e
+  http_code="$(
+    printf 'header = "Authorization: Bearer %s"\n' "$key" |
+      curl --config - \
+        --silent --show-error --max-time 30 \
+        --output "$body" \
+        --write-out '%{http_code}' \
+        "${base_url%/}/v1/models"
+  )"
+  local curl_status=$?
+  set -e
+  if [[ $curl_status -ne 0 ]]; then
+    rm -f "$body"
+    die "The Requesty model catalog could not be loaded."
+  fi
+  if [[ "$http_code" != 200 ]]; then
+    local message
+    message="$(jq -r '.error.message // .message // "unknown error"' "$body" 2>/dev/null || true)"
+    rm -f "$body"
+    die "Requesty /v1/models returned HTTP $http_code: $message"
+  fi
+  jq -e '.object == "list" and (.data | type == "array")' "$body" >/dev/null 2>&1 || {
+    rm -f "$body"
+    die "Requesty returned an unexpected catalog format."
+  }
+  printf '%s\n' "$body"
+}
+
+requesty_policy_ids() {
+  local catalog="$1"
+  local allowlist="${REQUESTY_POLICY_ALLOWLIST:-}"
+  jq -r --arg allowlist "$allowlist" '
+    ($allowlist | split(",") | map(select(length > 0))) as $allowed
+    | .data[]
+    | .id // empty
+    | select(startswith("policy/"))
+    | select(($allowed | length) == 0 or (. as $id | $allowed | index($id) != null))
+  ' "$catalog" | sort -u
+}
+
+requesty_picker_ids() {
+  local catalog="$1"
+  local allowlist="${REQUESTY_MODEL_ALLOWLIST:-}"
+  local allowed_json
+  if [[ -z "$allowlist" && -f "$REQUESTY_ALLOWLIST_FILE" && ! -L "$REQUESTY_ALLOWLIST_FILE" ]]; then
+    allowlist="$(
+      sed -E 's/[[:space:]]*#.*$//; /^[[:space:]]*$/d; s/^[[:space:]]+//; s/[[:space:]]+$//' \
+        "$REQUESTY_ALLOWLIST_FILE" |
+        paste -sd, -
+    )"
+  fi
+  if [[ -z "$allowlist" ]]; then
+    requesty_policy_ids "$catalog"
+    return
+  fi
+  allowed_json="$(
+    printf '%s' "$allowlist" |
+      tr ',' '\n' |
+      sed -E '/^[[:space:]]*$/d; s/^[[:space:]]+//; s/[[:space:]]+$//' |
+      jq -Rsc 'split("\n") | map(select(length > 0))'
+  )"
+  jq -r --argjson allowed "$allowed_json" '
+    .data as $catalog
+    | $allowed[]
+    | select(. as $id | $catalog | any(.id == $id))
+  ' "$catalog"
+}
+
+requesty_model_ids() {
+  local catalog="$1"
+  jq -r '.data[] | .id // empty' "$catalog" | sort -u
+}
+
+list_requesty() {
+  local kind="$1"
+  local format="${2:-text}"
+  local catalog
+  catalog="$(requesty_catalog)"
+  trap 'rm -f "${catalog:-}"' RETURN
+
+  local ids=()
+  if [[ "$kind" == policies ]]; then
+    mapfile -t ids < <(requesty_policy_ids "$catalog")
+  else
+    mapfile -t ids < <(requesty_model_ids "$catalog")
+  fi
+
+  if [[ "$format" == json ]]; then
+    printf '%s\n' "${ids[@]}" | jq -Rsc 'split("\n") | map(select(length > 0))'
+  else
+    printf '%s\n' "${ids[@]}"
+  fi
+  trap - RETURN
+  rm -f "$catalog"
+}
+
+list_requesty_choices() {
+  local format="${1:-text}"
+  local catalog
+  local ids=()
+  catalog="$(requesty_catalog)"
+  trap 'rm -f "${catalog:-}"' RETURN
+  mapfile -t ids < <(requesty_picker_ids "$catalog")
+
+  if [[ "$format" == json ]]; then
+    printf '%s\n' "${ids[@]}" | jq -Rsc 'split("\n") | map(select(length > 0))'
+  else
+    printf '%s\n' "${ids[@]}"
+  fi
+  trap - RETURN
+  rm -f "$catalog"
+}
+
+requesty_target_exists() {
+  local target="$1"
+  local catalog
+  catalog="$(requesty_catalog)"
+  trap 'rm -f "${catalog:-}"' RETURN
+  if ! jq -e --arg target "$target" '.data | any(.id == $target)' "$catalog" >/dev/null; then
+    die "Requesty target '$target' is not available for this API key."
+  fi
+  trap - RETURN
+  rm -f "$catalog"
+}
+
+apply_requesty() {
+  local target="$1"
+  local verify="${2:-true}"
+  local base_url source tmp
+
+  valid_requesty_target "$target"
+  [[ "$verify" == false ]] || requesty_target_exists "$target"
+  get_requesty_key true >/dev/null
+  base_url="${REQUESTY_BASE_URL:-$DEFAULT_REQUESTY_BASE_URL}"
+  [[ "$base_url" == https://* ]] || die "REQUESTY_BASE_URL must start with https://."
+
+  acquire_lock
+  ensure_dirs
+  save_baseline_once
+  if [[ -f "$SETTINGS" ]]; then
+    source="$SETTINGS"
+  else
+    source="$SWITCH_DIR/empty.json"
+    printf '{}\n' >"$source"
+  fi
+
+  tmp="$(mktemp "$CLAUDE_DIR/.settings.requesty.XXXXXX")"
+  jq \
+    --arg base "$base_url" \
+    --rawfile token "$REQUESTY_KEY_FILE" \
+    --arg model "$target" \
+    '
+      ($token | rtrimstr("\n")) as $auth_token
+      |
+      .fallbackModel = []
+      | .switchModelsOnFlag = false
+      | .availableModels = [$model]
+      | .enforceAvailableModels = true
+      | .env = (((.env // {}) | del(.ANTHROPIC_DEFAULT_FABLE_MODEL)) + {
+          "ANTHROPIC_BASE_URL": $base,
+          "ANTHROPIC_AUTH_TOKEN": $auth_token,
+          "ANTHROPIC_MODEL": $model,
+          "ANTHROPIC_SMALL_FAST_MODEL": $model,
+          "ANTHROPIC_DEFAULT_OPUS_MODEL": $model,
+          "ANTHROPIC_DEFAULT_SONNET_MODEL": $model,
+          "ANTHROPIC_DEFAULT_HAIKU_MODEL": $model,
+          "CLAUDE_CODE_SUBAGENT_MODEL": $model,
+          "CLAUDE_CODE_AUTO_MODE_MODEL": $model,
+          "CLAUDE_CODE_BG_CLASSIFIER_MODEL": $model,
+          "CLAUDE_CONTEXT_COLLAPSE_MODEL": $model,
+          "CLAUDE_CODE_DISABLE_LEGACY_MODEL_REMAP": "1"
+        })
+    ' "$source" >"$tmp"
+  valid_json_object "$tmp" || {
+    rm -f "$tmp"
+    die "The generated Claude configuration is invalid."
+  }
+  chmod 600 "$tmp"
+  mv -f "$tmp" "$SETTINGS"
+  rm -f "$SWITCH_DIR/empty.json"
+
+  printf 'Active: Requesty · %s\n' "$target"
+}
+
+pick_requesty() {
+  local catalog selected
+  local targets=()
+  catalog="$(requesty_catalog)"
+  trap 'rm -f "${catalog:-}"' RETURN
+  mapfile -t targets < <(requesty_picker_ids "$catalog")
+  ((${#targets[@]} > 0)) || die "No matching picker entries are available for this Requesty key."
+  selected="$(choose "Requesty model" "${targets[@]}")"
+  trap - RETURN
+  rm -f "$catalog"
+  apply_requesty "$selected" false
+}
+
+account_profile_path() {
+  printf '%s/%s.credentials.json\n' "$ACCOUNT_DIR" "$1"
+}
+
+account_state_path() {
+  printf '%s/%s.account.json\n' "$ACCOUNT_DIR" "$1"
+}
+
+valid_account_state() {
+  jq -e '
+    type == "object"
+    and (.oauthAccount | type == "object")
+    and (.oauthAccount.emailAddress | type == "string")
+    and (.userID | type == "string")
+  ' "$1" >/dev/null 2>&1
+}
+
+save_account_state() {
+  local name="$1"
+  local target tmp
+  [[ -f "$CLAUDE_STATE" ]] || return 0
+  jq -e '
+    (.oauthAccount | type == "object")
+    and (.oauthAccount.emailAddress | type == "string")
+    and (.userID | type == "string")
+  ' "$CLAUDE_STATE" >/dev/null 2>&1 || return 0
+  target="$(account_state_path "$name")"
+  tmp="$(mktemp "$ACCOUNT_DIR/.account-state.XXXXXX")"
+  jq '{
+    oauthAccount: .oauthAccount,
+    userID: .userID
+  }' "$CLAUDE_STATE" >"$tmp"
+  chmod 600 "$tmp"
+  mv -f "$tmp" "$target"
+}
+
+activate_account_state() {
+  local name="$1"
+  local profile tmp
+  profile="$(account_state_path "$name")"
+  if [[ ! -e "$CLAUDE_STATE" ]]; then
+    mkdir -p "$(dirname "$CLAUDE_STATE")"
+    printf '{}\n' >"$CLAUDE_STATE"
+    chmod 600 "$CLAUDE_STATE"
+  fi
+  [[ -f "$CLAUDE_STATE" ]] || return 0
+  jq -e 'type == "object"' "$CLAUDE_STATE" >/dev/null 2>&1 || return 0
+  tmp="$(mktemp "$(dirname "$CLAUDE_STATE")/.claude-state.switch.XXXXXX")"
+  if [[ -f "$profile" ]] && valid_account_state "$profile"; then
+    jq --slurpfile account "$profile" '
+      .oauthAccount = $account[0].oauthAccount
+      | .userID = $account[0].userID
+    ' "$CLAUDE_STATE" >"$tmp"
+  else
+    jq 'del(.oauthAccount, .userID)' "$CLAUDE_STATE" >"$tmp"
+  fi
+  chmod 600 "$tmp"
+  mv -f "$tmp" "$CLAUDE_STATE"
+}
+
+account_names() {
+  local file
+  ensure_dirs
+  for file in "$ACCOUNT_DIR"/*.credentials.json; do
+    [[ -e "$file" ]] || continue
+    [[ "$(basename "$file")" == ".previous.credentials.json" ]] && continue
+    basename "$file" .credentials.json
+  done | sort -u
+}
+
+usage_cache_path() {
+  printf '%s/%s.json\n' "$USAGE_CACHE_DIR" "$1"
+}
+
+valid_usage_record() {
+  jq -e '
+    type == "object"
+    and (.account | type == "string")
+    and (.status == "ok" or .status == "stale")
+    and (.fetched_at | type == "string")
+    and (.limits | type == "array")
+    and all(.limits[]?;
+      (.kind | type == "string")
+      and (.percent | type == "number")
+      and (.resets_at == null or (.resets_at | type == "string"))
+    )
+  ' "$1" >/dev/null 2>&1
+}
+
+usage_cache_is_fresh() {
+  local cache="$1"
+  local ttl="${CLAUDE_USAGE_CACHE_TTL:-$DEFAULT_USAGE_CACHE_TTL}"
+  local now modified
+  [[ "$ttl" =~ ^[0-9]+$ ]] || return 1
+  [[ -f "$cache" ]] && valid_usage_record "$cache" || return 1
+  now="$(date +%s)"
+  modified="$(stat -c %Y "$cache" 2>/dev/null || printf 0)"
+  ((now - modified <= ttl))
+}
+
+fetch_account_usage() {
+  local name="$1"
+  local profile token body cache tmp http_code curl_status fetched_at
+  profile="$(account_profile_path "$name")"
+  cache="$(usage_cache_path "$name")"
+  need_command curl
+  [[ -f "$profile" ]] && valid_credentials "$profile" || return 1
+  token="$(jq -r '.claudeAiOauth.accessToken // empty' "$profile")"
+  [[ -n "$token" && "$token" != *$'\n'* && "$token" != *$'\r'* && "$token" != *'"'* ]] ||
+    return 1
+  body="$(mktemp /tmp/claude-switcher-usage.XXXXXX.json)"
+
+  set +e
+  http_code="$(
+    printf 'header = "Authorization: Bearer %s"\nheader = "anthropic-version: 2023-06-01"\n' "$token" |
+      curl --config - \
+        --silent --show-error --max-time 15 \
+        --output "$body" \
+        --write-out '%{http_code}' \
+        "$DEFAULT_CLAUDE_USAGE_URL"
+  )"
+  curl_status=$?
+  set -e
+  if [[ $curl_status -ne 0 || "$http_code" != 200 ]] ||
+     ! jq -e '
+       type == "object"
+       and (.limits | type == "array")
+       and all(.limits[]?;
+         (.kind | type == "string")
+         and (.percent | type == "number")
+         and (.resets_at == null or (.resets_at | type == "string"))
+       )
+     ' "$body" >/dev/null 2>&1; then
+    rm -f "$body"
+    return 1
+  fi
+
+  fetched_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  ensure_dirs
+  tmp="$(mktemp "$USAGE_CACHE_DIR/.usage.XXXXXX")"
+  jq \
+    --arg account "$name" \
+    --arg fetched_at "$fetched_at" \
+    '{
+      account: $account,
+      status: "ok",
+      fetched_at: $fetched_at,
+      limits: [
+        .limits[] | {
+          kind,
+          group,
+          percent,
+          severity,
+          resets_at,
+          scope,
+          is_active
+        }
+      ],
+      extra_usage: (
+        if (.extra_usage | type) == "object"
+        then {
+          is_enabled: .extra_usage.is_enabled,
+          utilization: .extra_usage.utilization,
+          disabled_reason: .extra_usage.disabled_reason
+        }
+        else null
+        end
+      )
+    }' "$body" >"$tmp"
+  rm -f "$body"
+  valid_usage_record "$tmp" || {
+    rm -f "$tmp"
+    return 1
+  }
+  acquire_lock
+  chmod 600 "$tmp"
+  mv -f "$tmp" "$cache"
+  printf '%s\n' "$cache"
+}
+
+account_usage_record() {
+  local name="$1"
+  local refresh="${2:-false}"
+  local cache fetched
+  cache="$(usage_cache_path "$name")"
+  if [[ "$refresh" != true ]] && usage_cache_is_fresh "$cache"; then
+    cat "$cache"
+    return
+  fi
+  if fetched="$(fetch_account_usage "$name")"; then
+    cat "$fetched"
+  elif [[ -f "$cache" ]] && valid_usage_record "$cache"; then
+    jq '.status = "stale"' "$cache"
+  else
+    jq -n --arg account "$name" '{
+      account: $account,
+      status: "unknown",
+      fetched_at: null,
+      limits: [],
+      extra_usage: null
+    }'
+  fi
+}
+
+usage_summary() {
+  jq -r '
+    if .status == "unknown" then "usage unknown"
+    else
+      def pct($kind):
+        first(.limits[]? | select(.kind == $kind) | .percent) // null;
+      def scoped:
+        first(
+          .limits[]?
+          | select(.kind == "weekly_scoped" and .is_active == true)
+          | {
+              name: (.scope.model.display_name // .scope.surface // "scoped"),
+              percent,
+              severity
+            }
+        ) // null;
+      (pct("session")) as $session
+      | (pct("weekly_all")) as $week
+      | (scoped) as $scoped
+      | [
+          (if $session == null then empty else "5h \($session | round)%" end),
+          (if $week == null then empty else "week \($week | round)%" end),
+          (
+            if $scoped == null then empty
+            else "\($scoped.name) \($scoped.percent | round)%\(if $scoped.severity == "critical" then " !" else "" end)"
+            end
+          ),
+          (if .status == "stale" then "stale" else empty end)
+        ]
+      | if length == 0 then "usage unavailable" else join(" · ") end
+    end
+  '
+}
+
+list_account_usage() {
+  local format="${1:-text}"
+  local refresh="${2:-false}"
+  local account record
+  local accounts=()
+  local records_file
+  mapfile -t accounts < <(account_names)
+  ((${#accounts[@]} > 0)) ||
+    die "No Claude subscriptions have been saved. Run 'claude-switcher setup'."
+  records_file="$(mktemp /tmp/claude-switcher-usage-records.XXXXXX)"
+  trap 'rm -f "${records_file:-}"' RETURN
+  for account in "${accounts[@]}"; do
+    record="$(account_usage_record "$account" "$refresh")"
+    printf '%s\n' "$record" >>"$records_file"
+    if [[ "$format" == text ]]; then
+      printf '%s · %s\n' "$account" "$(usage_summary <<<"$record")"
+    fi
+  done
+  if [[ "$format" == json ]]; then
+    jq -s '.' "$records_file"
+  fi
+  trap - RETURN
+  rm -f "$records_file"
+}
+
+save_account() {
+  local name="$1"
+  local overwrite="${2:-false}"
+  local target
+  valid_account_name "$name"
+  [[ -f "$CREDENTIALS" ]] || die "No Claude credentials found. Sign in with /login first."
+  valid_credentials "$CREDENTIALS" ||
+    die "The active credential file does not have the expected Claude OAuth format."
+  acquire_lock
+  ensure_dirs
+  target="$(account_profile_path "$name")"
+  if [[ -e "$target" && "$overwrite" != true ]]; then
+    die "Claude subscription '$name' has already been saved."
+  fi
+  install -m 600 "$CREDENTIALS" "$target"
+  save_account_state "$name"
+  printf '%s\n' "$name" >"$ACTIVE_ACCOUNT"
+  chmod 600 "$ACTIVE_ACCOUNT"
+  printf 'Saved: Claude · %s\n' "$name"
+}
+
+sync_active_account() {
+  local previous_name previous_target
+  [[ -f "$CREDENTIALS" ]] || return 0
+  valid_credentials "$CREDENTIALS" || return 0
+  install -m 600 "$CREDENTIALS" "$ACCOUNT_DIR/.previous.credentials.json"
+  if [[ -f "$ACTIVE_ACCOUNT" ]]; then
+    previous_name="$(<"$ACTIVE_ACCOUNT")"
+    if [[ "$previous_name" =~ ^[A-Za-z0-9][A-Za-z0-9._@+-]{0,126}[A-Za-z0-9]$ ]]; then
+      previous_target="$(account_profile_path "$previous_name")"
+      install -m 600 "$CREDENTIALS" "$previous_target"
+      save_account_state "$previous_name"
+    fi
+  fi
+}
+
+use_account() {
+  local name="$1"
+  local source tmp
+  valid_account_name "$name"
+  ensure_dirs
+  source="$(account_profile_path "$name")"
+  [[ -f "$source" ]] || die "Claude subscription '$name' has not been saved. Run setup first."
+  valid_credentials "$source" ||
+    die "Saved Claude subscription '$name' does not have a valid OAuth format."
+
+  acquire_lock
+  sync_active_account
+  restore_baseline true
+
+  tmp="$(mktemp "$CLAUDE_DIR/.credentials.switch.XXXXXX")"
+  install -m 600 "$source" "$tmp"
+  mv -f "$tmp" "$CREDENTIALS"
+  activate_account_state "$name"
+  printf '%s\n' "$name" >"$ACTIVE_ACCOUNT"
+  chmod 600 "$ACTIVE_ACCOUNT"
+
+  printf 'Active: Claude · %s\n' "$name"
+}
+
+pick_account() {
+  local selected account record index
+  local accounts=()
+  local labels=()
+  mapfile -t accounts < <(account_names)
+  ((${#accounts[@]} > 0)) ||
+    die "No Claude subscriptions have been saved. Run 'claude-switcher setup'."
+  for account in "${accounts[@]}"; do
+    record="$(account_usage_record "$account" false)"
+    labels+=("$account  ·  $(usage_summary <<<"$record")")
+  done
+  selected="$(choose "Claude subscription" "${labels[@]}")"
+  for index in "${!labels[@]}"; do
+    if [[ "${labels[$index]}" == "$selected" ]]; then
+      use_account "${accounts[$index]}"
+      return
+    fi
+  done
+  die "The selected Claude subscription could not be resolved."
+}
+
+setup() {
+  local requested="${1:-}"
+  local overwrite=false answer
+
+  ensure_dirs
+  if [[ ! -f "$CREDENTIALS" ]] || ! valid_credentials "$CREDENTIALS"; then
+    printf 'Claude subscription: not saved (no active Claude OAuth login found)\n'
+    printf 'Sign in to Claude Code with /login, then run setup again.\n'
+    return
+  fi
+
+  if [[ -z "$requested" ]]; then
+    [[ -t 0 ]] || die "Pass the email address: claude-switcher setup EMAIL"
+    printf 'Email address of the currently signed-in Claude subscription: ' >&2
+    read -r requested
+  fi
+  valid_account_name "$requested"
+  if [[ -e "$(account_profile_path "$requested")" ]]; then
+    if [[ -t 0 && -z "${1:-}" ]]; then
+      printf "Claude subscription '%s' is already saved. Update it? [y/N] " "$requested" >&2
+      read -r answer
+      [[ "$answer" =~ ^[Yy]$ ]] || {
+        printf 'No changes were made to the Claude subscription.\n'
+        return
+      }
+      overwrite=true
+    else
+      overwrite=true
+    fi
+  fi
+  save_account "$requested" "$overwrite"
+
+  local saved=()
+  mapfile -t saved < <(account_names)
+  printf 'Saved Claude subscriptions: %d\n' "${#saved[@]}"
+}
+
+show_status() {
+  local backend="Claude" model="" account="unknown"
+  if [[ -f "$SETTINGS" ]] &&
+     jq -e '((.env.ANTHROPIC_BASE_URL? // "") | test("^https://router(\\.eu)?\\.requesty\\.ai/?$"))' "$SETTINGS" >/dev/null 2>&1; then
+    backend="Requesty"
+    model="$(jq -r '.env.ANTHROPIC_MODEL // "<no model>"' "$SETTINGS")"
+  fi
+  if [[ -f "$ACTIVE_ACCOUNT" ]]; then
+    account="$(<"$ACTIVE_ACCOUNT")"
+  fi
+
+  printf 'Backend: %s\n' "$backend"
+  if [[ "$backend" == Requesty ]]; then
+    if [[ "$model" == policy/* ]]; then
+      printf 'Policy:  %s\n' "$model"
+    else
+      printf 'Model:   %s\n' "$model"
+    fi
+    printf 'Claude:  %s (OAuth is ready but currently overridden)\n' "$account"
+  else
+    printf 'Account: %s\n' "$account"
+  fi
+  printf 'Requesty key: %s\n' "$([[ -s "$REQUESTY_KEY_FILE" ]] && printf saved || printf missing)"
+  printf 'Baseline: %s\n' "$(baseline_is_saved && printf saved || printf inactive)"
+}
+
+interactive_main() {
+  local provider
+  provider="$(choose "Backend" "Claude" "Requesty")"
+  case "$provider" in
+    Claude) pick_account ;;
+    Requesty) pick_requesty ;;
+  esac
+}
+
+requesty_command() {
+  case "${1:-}" in
+    "")
+      pick_requesty
+      ;;
+    policies|models)
+      local kind="$1"
+      local format="${2:-}"
+      [[ -z "$format" || "$format" == "--json" ]] ||
+        die "Usage: claude-switcher requesty $kind [--json]"
+      [[ $# -le 2 ]] || die "Too many arguments."
+      list_requesty "$kind" "$([[ "$format" == "--json" ]] && printf json || printf text)"
+      ;;
+    choices)
+      local format="${2:-}"
+      [[ -z "$format" || "$format" == "--json" ]] ||
+        die "Usage: claude-switcher requesty choices [--json]"
+      [[ $# -le 2 ]] || die "Too many arguments."
+      list_requesty_choices "$([[ "$format" == "--json" ]] && printf json || printf text)"
+      ;;
+    *)
+      [[ $# -eq 1 ]] || die "Usage: claude-switcher requesty [provider/model|policy/NAME]"
+      apply_requesty "$1"
+      ;;
+  esac
+}
+
+claude_command() {
+  case "${1:-}" in
+    "")
+      pick_account
+      ;;
+    usage)
+      shift
+      local format=text
+      local refresh=false
+      while (($# > 0)); do
+        case "$1" in
+          --json) format=json ;;
+          --refresh) refresh=true ;;
+          *) die "Usage: claude-switcher claude usage [--json] [--refresh]" ;;
+        esac
+        shift
+      done
+      list_account_usage "$format" "$refresh"
+      ;;
+    *)
+      [[ $# -eq 1 ]] || die "Usage: claude-switcher claude [EMAIL]"
+      use_account "$1"
+      ;;
+  esac
+}
+
+main() {
+  need_command jq
+  case "${1:-}" in
+    "")
+      interactive_main
+      ;;
+    claude)
+      shift
+      claude_command "$@"
+      ;;
+    requesty)
+      need_command curl
+      shift
+      requesty_command "$@"
+      ;;
+    setup)
+      [[ $# -le 2 ]] || die "Usage: claude-switcher setup [EMAIL]"
+      setup "${2:-}"
+      ;;
+    status)
+      [[ $# -eq 1 ]] || die "status does not accept arguments."
+      show_status
+      ;;
+    config)
+      [[ "${2:-}" == restore-baseline && $# -eq 2 ]] ||
+        die "Usage: claude-switcher config restore-baseline"
+      restore_baseline false
+      ;;
+    help|-h|--help)
+      usage
+      ;;
+    version|-V|--version)
+      printf 'claude-switcher %s\n' "$VERSION"
+      ;;
+    *)
+      die "Unknown command '$1'. Run: claude-switcher help"
+      ;;
+  esac
+}
+
+main "$@"

@@ -1,0 +1,6 @@
+**
+!claude-switcher
+!tests/
+!tests/**
+!docker/
+!docker/**

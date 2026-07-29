@@ -1,0 +1,7 @@
+{
+  "model": "opus",
+  "effortLevel": "high",
+  "env": {
+    "EXAMPLE_NON_SECRET_SETTING": "example-value"
+  }
+}

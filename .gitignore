@@ -1,0 +1,29 @@
+# Secrets and local environment
+.demo-private/
+.env
+.env.*
+!.env.example
+*.token
+*.secret
+*.credentials.json
+credentials.json
+settings.json
+config.json
+
+# Local state and caches
+.claude-switcher/*
+!.claude-switcher/README.md
+!.claude-switcher/*.example
+.cache/
+tmp/
+*.log
+
+# Editor and OS files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Test output
+coverage/
+test-results/

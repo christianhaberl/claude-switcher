@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+output=""
+write_out=""
+url=""
+config=""
+
+while (($# > 0)); do
+  case "$1" in
+    --output)
+      output="$2"
+      shift 2
+      ;;
+    --write-out)
+      write_out="$2"
+      shift 2
+      ;;
+    --config)
+      if [[ "$2" == "-" ]]; then
+        config="$(cat)"
+      else
+        config="$(<"$2")"
+      fi
+      shift 2
+      ;;
+    --header)
+      printf 'fake curl rejects secrets passed through --header\n' >&2
+      exit 90
+      ;;
+    --max-time)
+      shift 2
+      ;;
+    --silent|--show-error)
+      shift
+      ;;
+    http://*|https://*)
+      url="$1"
+      shift
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+
+[[ "$config" == *"Authorization: Bearer "* ]] || {
+  printf 'missing bearer config on stdin\n' >&2
+  exit 91
+}
+[[ -n "$output" && -n "$url" ]] || exit 2
+
+http_code="${FAKE_CURL_HTTP_CODE:-200}"
+case "${FAKE_CURL_FAILURE:-}" in
+  connection)
+    exit 7
+    ;;
+  timeout)
+    exit 28
+    ;;
+esac
+
+if [[ "${FAKE_CURL_BODY:-}" == invalid-json ]]; then
+  printf 'not json\n' >"$output"
+elif [[ "$url" == */api/oauth/usage ]]; then
+  printf '%s\n' '{
+    "limits": [
+      {
+        "kind": "session",
+        "group": "session",
+        "percent": 12,
+        "severity": "normal",
+        "resets_at": "2030-01-01T01:00:00Z",
+        "scope": null,
+        "is_active": false
+      },
+      {
+        "kind": "weekly_all",
+        "group": "weekly",
+        "percent": 42,
+        "severity": "normal",
+        "resets_at": "2030-01-07T01:00:00Z",
+        "scope": null,
+        "is_active": false
+      },
+      {
+        "kind": "weekly_scoped",
+        "group": "weekly",
+        "percent": 92,
+        "severity": "critical",
+        "resets_at": "2030-01-07T01:00:00Z",
+        "scope": {
+          "model": {"id": null, "display_name": "Fable"},
+          "surface": null
+        },
+        "is_active": true
+      }
+    ],
+    "extra_usage": {
+      "is_enabled": false,
+      "utilization": 0,
+      "disabled_reason": null
+    }
+  }' >"$output"
+elif [[ "${FAKE_CURL_BODY:-}" == empty-catalog ]]; then
+  printf '%s\n' '{"object":"list","data":[]}' >"$output"
+else
+  printf '%s\n' '{
+    "object": "list",
+    "data": [
+      {"id": "policy/kimi-eu", "object": "model"},
+      {"id": "policy/gpt", "object": "model"},
+      {"id": "openai/gpt-5.6-sol", "object": "model"},
+      {"id": "xai/grok-4.5", "object": "model"}
+    ]
+  }' >"$output"
+fi
+
+if [[ "$write_out" == "%{http_code}" ]]; then
+  printf '%s' "$http_code"
+fi

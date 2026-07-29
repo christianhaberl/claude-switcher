@@ -1,0 +1,17 @@
+# Curated demo list, verified against one Requesty account on 2026-07-30.
+# Availability is account-dependent and model IDs can change.
+openai/gpt-5.6-sol
+moonshot/kimi-k3
+xai/grok-4.5
+vertex/gemini-3.6-flash
+google/gemini-3.1-pro-preview
+zai/glm-5.2
+alibaba/qwen3.7-max
+xiaomi/mimo-v2.5-pro
+deepseek/deepseek-v4-pro
+minimaxi/minimax-m3
+thinkingmachines/inkling
+nvidia/nemotron-3-ultra-550b-a55b
+mistral/mistral-medium-3-5
+google/gemma-4-31b-it
+groq/openai/gpt-oss-120b
